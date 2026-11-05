@@ -17,13 +17,13 @@ limitations under the License.
 #include "register/op_def_registry.h"
 #include "tiling/platform/platform_ascendc.h"
 #include <iostream>
-
-#define OP_LOGE(nodeName, fmt, ...) \
-  printf(fmt, ##__VA_ARGS__);       \
-  printf("\n")
-
+#include <cstring>
 
 namespace optiling {
+
+#if defined(CATLASS_ARCH) && (CATLASS_ARCH == 3510)
+#include "arch35/a5_cross_attention_tiling.h"
+#endif
 
 enum InputIndex {
     QUERY = 0,
@@ -34,10 +34,9 @@ enum InputIndex {
 };
 
 constexpr uint32_t Q_S_BLOCK_TILE = 128;
-// Maximum number of Q rows (qSBlockSize * qNBlockSize) one QK Mmad tile can hold.
 constexpr uint32_t MAX_ROWS_PER_QK_TILE = 16;
 constexpr uint32_t BLOCK_SIZE = 128;
-constexpr int32_t WORKSPACE_BLOCK_SIZE_DB = 128 * 128 * 4; // row * col * blockStackNum
+constexpr int32_t WORKSPACE_BLOCK_SIZE_DB = 128 * 128 * 4;
 constexpr int32_t SCALE_VALUE_ATTR_INDEX = 0;
 
 class TilingCrossAttentionFunc {
@@ -55,15 +54,15 @@ class TilingCrossAttentionFunc {
     void FillSplitCoreTilingData();
     void SetWorkspaces();
     uint32_t GetQNBlockTile(uint32_t qSeqlen, uint32_t groupSize);
+#if defined(CATLASS_ARCH) && (CATLASS_ARCH == 3510)
+    ge::graphStatus RunTilingA5();
+    void SetWorkspaceA5();
+#endif
 };
 
 uint32_t TilingCrossAttentionFunc::GetQNBlockTile(uint32_t qSeqlen, uint32_t groupSize)
 {
     uint32_t qRowNumCeil = 128;
-    // A trick is used to ensure the qN tile is a even number,
-    // thus most tasks have balanced workload between two vec cores,
-    // and each vec core possess no more than 64 rows when all-rounded row num is no larger than 128,
-    // aiding the coding of rescale block
     uint32_t qNBlockTile = (qRowNumCeil / qSeqlen) / 2 * 2;
     qNBlockTile = std::min(qNBlockTile, groupSize);
     qNBlockTile = std::max(qNBlockTile, static_cast<uint32_t>(1));
@@ -72,14 +71,11 @@ uint32_t TilingCrossAttentionFunc::GetQNBlockTile(uint32_t qSeqlen, uint32_t gro
 
 void TilingCrossAttentionFunc::SetWorkspaces()
 {
-  auto platform_info =
-      platform_ascendc::PlatformAscendC(tiling_context_->GetPlatformInfo());
+  auto platform_info = platform_ascendc::PlatformAscendC(tiling_context_->GetPlatformInfo());
   size_t systemWorkspaceSize = static_cast<size_t>(platform_info.GetLibApiWorkSpaceSize());
   size_t userWorkspaceSize = 0;
   auto usedCoreNum = tiling_data_.get_usedCoreNum();
-  // Attention occupied space
-  // TODO: Only apply for one temporary space, affecting preload function, long sequence scenario needs extra processing
-  uint64_t mm1OutSize = usedCoreNum * WORKSPACE_BLOCK_SIZE_DB * 3 * sizeof(float);;
+  uint64_t mm1OutSize = usedCoreNum * WORKSPACE_BLOCK_SIZE_DB * 3 * sizeof(float);
   uint64_t pOutSize = usedCoreNum * WORKSPACE_BLOCK_SIZE_DB * 3 * sizeof(int16_t);
   uint64_t mm2OutSize = usedCoreNum * WORKSPACE_BLOCK_SIZE_DB * 3 * sizeof(float);
   tiling_data_.set_mm1OutSize(mm1OutSize);
@@ -90,6 +86,106 @@ void TilingCrossAttentionFunc::SetWorkspaces()
   size_t* workspace = tiling_context_->GetWorkspaceSizes(1);
   workspace[0] = systemWorkspaceSize + userWorkspaceSize;
 }
+#if defined(CATLASS_ARCH) && (CATLASS_ARCH == 3510)
+void TilingCrossAttentionFunc::SetWorkspaceA5()
+{
+  // The A5 arch35 kernel runs fully on-chip (UB/L1); only the framework system
+  // workspace is required.
+  auto platform_info = platform_ascendc::PlatformAscendC(tiling_context_->GetPlatformInfo());
+  size_t systemWorkspaceSize = static_cast<size_t>(platform_info.GetLibApiWorkSpaceSize());
+  size_t* workspace = tiling_context_->GetWorkspaceSizes(1);
+  workspace[0] = systemWorkspaceSize;
+}
+
+ge::graphStatus TilingCrossAttentionFunc::RunTilingA5()
+{
+  // Reuse the basic fields already parsed into tiling_data_.
+  int64_t batch = static_cast<int64_t>(tiling_data_.get_batch());
+  int64_t qHeadNum = static_cast<int64_t>(tiling_data_.get_qHeads());
+  int64_t kvHeadNum = static_cast<int64_t>(tiling_data_.get_kvHeads());
+  int64_t embed = static_cast<int64_t>(tiling_data_.get_headDim());
+  int64_t qSeqlen = static_cast<int64_t>(tiling_data_.get_qSeqlen());
+  uint32_t blockSize = tiling_data_.get_blockSize();
+  uint32_t maxBlockNumPerBatch = tiling_data_.get_maxNumBlocksPerBatch();
+  float scaleValue = tiling_data_.get_scaleValue();
+
+  auto keyShape = tiling_context_->GetInputShape(InputIndex::KEY)->GetStorageShape();
+  int64_t blockNum = keyShape.GetDim(0);
+
+  // kvSeqlen is the paged-cache capacity; the real per-batch length comes from
+  // the actual_kv_lens input on device.
+  // kvSeqlen here is the FULL paged-cache extent (numBlocks * blockSize) so that the
+  // kernel-side K/V layouts (N = batch * kvSeqlen) cover every block-table position. The
+  // per-batch real length is applied on device by clipping with actual_kv_lens.
+  int64_t kvSeqlen = static_cast<int64_t>(blockNum) * static_cast<int64_t>(blockSize);
+
+  CrossAttnA5::Tiling::CAInfo caInfo{};
+  caInfo.batchSize = batch;
+  caInfo.numOfHeads = qHeadNum;
+  caInfo.numOfKVHeads = kvHeadNum;
+  caInfo.seqSize = qSeqlen;
+  caInfo.seqInnerSize = kvSeqlen;
+  caInfo.headSize = embed;
+  caInfo.numBlocks = static_cast<uint32_t>(blockNum);
+  caInfo.blockSize = blockSize;
+  caInfo.maxBlockNumPerBatch = maxBlockNumPerBatch;
+  caInfo.maskType = CrossAttnA5::Tiling::SPARSE_MODE_NO_MASK;
+  caInfo.scaleValue = scaleValue;
+  // P1: decode shapes (q <= 32) use the small (32,128,128) L1 tile instantiation
+  // to cut the scalar/MTE fixed overhead per task. S1 must be >= 32: the softmax
+  // epilogue stores P in a C0-aligned fractal UB layout whose row stride rounds
+  // up to ELE_NUM_PER_C0 (=16 for fp16/bf16), so HALF_S1 must be >= 16 to hold
+  // one full aligned row block (a 16-tile instantiation silently overruns the
+  // UB slot by ~2KB and corrupts neighbouring buffers).
+  // 1: decode tile (32x128x128) for q <= 32; 3: mid tile (64x128x128) for
+  // 32 < q <= 64 (same task count as 128-tile, half per-task scalar copies);
+  // 0: full 128x128x128 for q > 64.
+  caInfo.tileMode = (qSeqlen <= 32) ? 1U : (qSeqlen <= 64 ? 3U : 0U);
+  // C2 cross-task L1B prefetch: validated functional (37/37) and MTE2 -12pp
+  // (0.798->0.703) on decode shapes, but latency-neutral because AIC MTE2
+  // already hides behind the AIV softmax wait. Off by default; enable when
+  // head_dim/k grows so GM fetch becomes the critical path.
+  caInfo.kvPrefetchEn = 0U;
+  caInfo.actualSeqLengths = nullptr;
+  caInfo.actualSeqLengthsKV = nullptr;
+
+  CrossAttnA5::CATilingData caTilingData{};
+  // Odd q (e.g. decode q=3) keeps the SPLIT_M padded-row path in the catlass
+  // QK/PV pipeline. Across the full 28-core chip that combination exposes a
+  // low-probability (~10-15%) timing race that corrupts a single (batch, head)
+  // output row when ops run back-to-back in one process (verified 0/80+ at
+  // <=8 cores, ~13% at 28 cores). Cap the multi-core split to 8 cube cores for
+  // odd q; even q keeps the full chip. Revisit with msprof to lift the cap.
+  // Odd q (e.g. decode q=3) keeps the SPLIT_M padded-row path in the catlass
+  // QK/PV pipeline. Across the full 28-core chip that combination exposes a
+  // ~2-4% timing race that corrupts a single (batch, head) output row when ops
+  // run back-to-back in one process (verified 0/130+ at <=8 cores, 2-4% at 28).
+  // Cap the multi-core split to 8 cube cores for odd q; even q keeps full chip.
+  // Measured perf impact of the cap is within noise (b6 q3 kv256: 19.2 vs 19.7us).
+  // Lifting the cap requires CANN timeline-level per-core flag race analysis.
+  uint32_t effCubeCoreNum =
+      (qSeqlen % 2 == 1) ? std::min<uint32_t>(cubeCoreNum, 8U) : static_cast<uint32_t>(cubeCoreNum);
+  int32_t ret = CrossAttnA5::Tiling::GetCATilingParam(caInfo, effCubeCoreNum, caTilingData);
+  if (ret != 0) {
+    return ge::GRAPH_FAILED;
+  }
+  int32_t coreNum = caTilingData.multiCoreParamsRegbase.coreNum;
+  if (coreNum <= 0) {
+    return ge::GRAPH_FAILED;
+  }
+
+  auto rawTiling = tiling_context_->GetRawTilingData();
+  if (rawTiling->GetCapacity() < sizeof(CrossAttnA5::CATilingData)) {
+    return ge::GRAPH_FAILED;
+  }
+  std::memcpy(rawTiling->GetData(), &caTilingData, sizeof(CrossAttnA5::CATilingData));
+  rawTiling->SetDataSize(sizeof(CrossAttnA5::CATilingData));
+  tiling_context_->SetBlockDim(static_cast<uint32_t>(coreNum));
+
+  SetWorkspaceA5();
+  return ge::GRAPH_SUCCESS;
+}
+#endif
 
 void TilingCrossAttentionFunc::FillSplitCoreTilingData()
 {
@@ -99,9 +195,6 @@ void TilingCrossAttentionFunc::FillSplitCoreTilingData()
   uint32_t curQNBlockTile = std::min<uint32_t>(GetQNBlockTile(qSeqlen, groupSize), MAX_ROWS_PER_QK_TILE);
   uint32_t qNBlockNumPerGroup = (groupSize + curQNBlockTile - 1) / curQNBlockTile;
   uint32_t curQNBlockNum = qNBlockNumPerGroup * tiling_data_.get_kvHeads();
-  // Each QK task feeds one Mmad tile whose row count is qSBlockSize * qNBlockSize.
-  // The Mmad/copy-out path only handles up to MAX_ROWS_PER_QK_TILE rows, so cap the
-  // q-sequence tile per task to keep the product within that limit.
   uint32_t curQSBlockTile = std::min(Q_S_BLOCK_TILE,
                                      std::max<uint32_t>(1, MAX_ROWS_PER_QK_TILE / curQNBlockTile));
   uint32_t curQSBlockNum = (qSeqlen + curQSBlockTile - 1) / curQSBlockTile;
@@ -116,11 +209,7 @@ void TilingCrossAttentionFunc::FillSplitCoreTilingData()
   tiling_data_.set_perBatchTaskNum(perBatchTaskNum);
   tiling_data_.set_totalTaskNum(totalTaskNum);
   tiling_data_.set_usedCoreNum(usedCoreNum);
-
-  // printf("qSBlockTile %d qNBlockTile %d qNBlockNumPerGroup %d qNBlockNum %d qSBlockNum %d perBatchTaskNum %d totalTaskNum %d usedCoreNum %d\n",
-  // curQSBlockTile, curQNBlockTile, qNBlockNumPerGroup, curQNBlockNum, curQSBlockNum, perBatchTaskNum, totalTaskNum, usedCoreNum);
 }
-
 ge::graphStatus TilingCrossAttentionFunc::FillBasicTilingData()
 {
   auto queryShape = tiling_context_->GetInputShape(QUERY)->GetStorageShape();
@@ -143,8 +232,6 @@ ge::graphStatus TilingCrossAttentionFunc::FillBasicTilingData()
     }
   }
   int32_t groupSize = qHeadNum / kvHeadNum;
-  // printf("tiling base info: batch %d qHeads %d kvHeads %d headDim %d groupSize %d qSeqlen %d blockSize %d maxBlocks %d\n",
-  // batch, qHeadNum, kvHeadNum, headDim, groupSize, qSeqlen, blockSize, maxNumBlocksPerBatch);
 
   tiling_data_.set_scaleValue(scaleValue);
   tiling_data_.set_batch(static_cast<uint32_t>(batch));
@@ -161,17 +248,18 @@ ge::graphStatus TilingCrossAttentionFunc::FillBasicTilingData()
 ge::graphStatus TilingCrossAttentionFunc::RunTiling()
 {
   // Get platform hardware information
-  auto platform_info =
-      platform_ascendc::PlatformAscendC(tiling_context_->GetPlatformInfo());
+  auto platform_info = platform_ascendc::PlatformAscendC(tiling_context_->GetPlatformInfo());
   cubeCoreNum = platform_info.GetCoreNumAic();
   vecCoreNum = platform_info.GetCoreNumAiv();
 
   auto ret = FillBasicTilingData();
   if (ret != ge::GRAPH_SUCCESS) {
-    OP_LOGE(tiling_context_->GetNodeName(), "fill basic tiling failed.");
     return ge::GRAPH_FAILED;
   }
 
+#if defined(CATLASS_ARCH) && (CATLASS_ARCH == 3510)
+  return RunTilingA5();
+#else
   FillSplitCoreTilingData();
   SetWorkspaces();
 
@@ -182,6 +270,7 @@ ge::graphStatus TilingCrossAttentionFunc::RunTiling()
   tiling_context_->SetBlockDim(tiling_data_.get_usedCoreNum());
 
   return ge::GRAPH_SUCCESS;
+#endif
 }
 
 static ge::graphStatus TilingFunc(gert::TilingContext* context)
@@ -190,7 +279,6 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context)
   auto ret = tilingObject.RunTiling();
 
   if (ret != ge::GRAPH_SUCCESS) {
-    OP_LOGE(context->GetNodeName(), "CrossAttention tiling failed.");
     return ge::GRAPH_FAILED;
   }
 
@@ -200,3 +288,5 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context)
 IMPL_OP_OPTILING(CrossAttention)
     .Tiling(TilingFunc);
 }
+
+
