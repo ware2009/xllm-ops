@@ -131,6 +131,10 @@ ge::graphStatus TilingCrossAttentionFunc::RunTilingA5()
   caInfo.maxBlockNumPerBatch = maxBlockNumPerBatch;
   caInfo.maskType = CrossAttnA5::Tiling::SPARSE_MODE_NO_MASK;
   caInfo.scaleValue = scaleValue;
+  // AIV-2 merged-kv tile (S2=256) validated functional 37/37 but perf-neutral
+  // (task-count halving offset by 2x L1B traffic + two-pass softmax), so the
+  // (32,128,128) decode tile stays default; tileMode=5 infrastructure remains
+  // available for future larger-q/k pipeline rework.\n  caInfo.tileMode = (qSeqlen <= 32) ? 1U : (qSeqlen <= 64 ? 3U : 0U);
   // P1: decode shapes (q <= 32) use the small (32,128,128) L1 tile instantiation
   // to cut the scalar/MTE fixed overhead per task. S1 must be >= 32: the softmax
   // epilogue stores P in a C0-aligned fractal UB layout whose row stride rounds
@@ -140,7 +144,6 @@ ge::graphStatus TilingCrossAttentionFunc::RunTilingA5()
   // 1: decode tile (32x128x128) for q <= 32; 3: mid tile (64x128x128) for
   // 32 < q <= 64 (same task count as 128-tile, half per-task scalar copies);
   // 0: full 128x128x128 for q > 64.
-  caInfo.tileMode = (qSeqlen <= 32) ? 1U : (qSeqlen <= 64 ? 3U : 0U);
   // C2 cross-task L1B prefetch: validated functional (37/37) and MTE2 -12pp
   // (0.798->0.703) on decode shapes, but latency-neutral because AIC MTE2
   // already hides behind the AIV softmax wait. Off by default; enable when
