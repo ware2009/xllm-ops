@@ -294,6 +294,7 @@ private:
     static constexpr int stripe_ = 8;
     __gm__ uint32_t* table_ = nullptr;
     bool compact_diagonal_ = false;
+    bool deferred_fix_wait_ = false;
     bool isHighPrecision = true;
     bool is_syn = false;
     int32_t last_idx = 0;
@@ -308,6 +309,9 @@ template <bool FIXED_PV, typename T_LEFT, typename T_RIGHT, typename T_OUTPUT>
 __aicore__ __inline__ void  CubeForwardPrefetchBank<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::cube2_matmul_op(
     const Address::PhyAddrForwardCube2Online<T_LEFT, T_RIGHT, T_OUTPUT> *src,
     int64_t src_len, int64_t vcore_num_per_head, int64_t roundId) {
+    if constexpr (FIXED_PV) {
+        deferred_fix_wait_ = true;
+    }
     panel_acc_ = FIXED_PV && paired_scores_;
     const int pGroup=paired_scores_ ? ((Y*F)%24==0 ? stripe_ : 1) : 1;
     const auto vectorGroups = FIXED_PV ? 1 : vcore_num_per_head;
@@ -561,14 +565,6 @@ __aicore__ __inline__ void  CubeForwardPrefetchBank<TYPE, IF_BF16, WORKSPACE_TYP
                     ping_pong_flag_l0_a_ = 1 - ping_pong_flag_l0_a_;
                     ping_pong_flag_l0_c_ = 1 - ping_pong_flag_l0_c_;
                 }
-                if constexpr (FIXED_PV) {
-                    if (last_k) {
-                        // Both result tiles consume this KV tile. MTE2 waits
-                        // once before either producer buffer can be recycled.
-                        set_flag(PIPE_M, PIPE_MTE2, EVENT_ID7);
-                        wait_flag(PIPE_M, PIPE_MTE2, EVENT_ID7);
-                    }
-                }
                 set_flag(PIPE_M, PIPE_MTE1, ping_pong_flag_l0_b_ + 2);
                 ping_pong_flag_l0_b_ = 1 - ping_pong_flag_l0_b_;
             }
@@ -579,6 +575,11 @@ __aicore__ __inline__ void  CubeForwardPrefetchBank<TYPE, IF_BF16, WORKSPACE_TYP
 
             ping_pong_flag_l1_a_ = 1 - ping_pong_flag_l1_a_;
             ping_pong_flag_l1_b_ = 1 - ping_pong_flag_l1_b_;
+        }
+        if constexpr (FIXED_PV) {
+            // Publish the O tile only after all of this section's fixpipe
+            // stores, without draining the QK fixpipe behind it.
+            set_flag(PIPE_FIX, PIPE_MTE2, EVENT_ID6);
         }
         if constexpr (!IF_BF16) {
           if (src[idx].onEndSection) {
@@ -596,6 +597,7 @@ __aicore__ __inline__ void CubeForwardPrefetchBank<TYPE, IF_BF16, WORKSPACE_TYPE
 {
     auto l1a_buf = slot ? l1_local_diag_ping_ : l1_local_diag_pong_;
     auto l1b_buf = slot ? l1_local_attention_ping_ : l1_local_attention_pong_;
+    wait_flag(PIPE_MTE1, PIPE_MTE2, slot ? EVENT_ID4 : EVENT_ID5);
     AscendC::GlobalTensor<float> packed;
     packed.SetGlobalBuffer(addr.left, DIAG_TILE_ROWS * DIAG_C0);
     const uint32_t diag_elems = paired_scores_ ? BANK_ISOLATED_DIAG_TILE_ELEMS : DIAG_TILE_ELEMS;
@@ -655,6 +657,9 @@ __aicore__ __inline__ void CubeForwardPrefetchBank<TYPE, IF_BF16, WORKSPACE_TYPE
         for (int r=0; r<8; ++r) {
             load_cbuf_to_cb_transpose(l0b_out+r*2048,l1b_buf+r*2048,0,8,1,0,inc,7);
         }
+        if (compact_diagonal_) {
+            set_flag(PIPE_MTE1, PIPE_MTE2, ping_flag ? EVENT_ID4 : EVENT_ID5);
+        }
         set_flag(PIPE_MTE1,PIPE_M,EVENT_ID7);
         wait_flag(PIPE_MTE1,PIPE_M,EVENT_ID7);
         for (int g=0; g<groups; ++g) {
@@ -691,6 +696,9 @@ __aicore__ __inline__ void CubeForwardPrefetchBank<TYPE, IF_BF16, WORKSPACE_TYPE
             7 // dstFracStride
         );
     }
+    if (compact_diagonal_) {
+        set_flag(PIPE_MTE1, PIPE_MTE2, ping_flag ? EVENT_ID4 : EVENT_ID5);
+    }
     set_flag(PIPE_MTE1, PIPE_M, EVENT_ID7);
     wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID7);
 
@@ -717,15 +725,14 @@ template <typename TYPE, bool IF_BF16, typename WORKSPACE_TYPE, bool MIXED_QK>
 __aicore__ __inline__ void CubeForwardPrefetchBank<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::diag_matmul(
     __gm__ float *gm_base, __gm__ float *gm_diag, int32_t ky, bool copy_out) {
     int32_t ping_flag = 1;
-    set_flag(PIPE_M, PIPE_MTE2, EVENT_ID7);
-    wait_flag(PIPE_M, PIPE_MTE2, EVENT_ID7);
-
-    set_flag(PIPE_FIX, PIPE_MTE2, EVENT_ID7);
-    wait_flag(PIPE_FIX, PIPE_MTE2, EVENT_ID7);
+    if (deferred_fix_wait_) {
+        wait_flag(PIPE_FIX, PIPE_MTE2, EVENT_ID6);
+    } else {
+        set_flag(PIPE_FIX, PIPE_MTE2, EVENT_ID7);
+        wait_flag(PIPE_FIX, PIPE_MTE2, EVENT_ID7);
+    }
 
     if (compact_diagonal_) {
-        set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
-        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
         // Each operand pair has its own L1 bank. MTE2 can load the second
         // pair while MTE1/Cube consumes the first.
         StageDiagOperands({gm_diag, gm_base, gm_base}, 1);
@@ -849,10 +856,13 @@ __aicore__ __inline__ void CubeForwardPrefetchBank<TYPE, IF_BF16, WORKSPACE_TYPE
                         set_flag(PIPE_MTE2, PIPE_MTE1, l1_slot);
                     }
                     wait_flag(PIPE_MTE1, PIPE_M, event);
-                    mad(l0_c_ping_, l0_a_ping_, l0b, 256, 128, 128, 3, 0, 0, 1);
+                    mad(l0_c_ping_, l0_a_ping_, l0b, 128, 128, 128, 3, 0, 0, 1);
+                    copy_matrix_cc_to_gm(gm_c, l0_c_ping_, 0, 128, 128, 128, 128,
+                                         3, F322F16, 0, false, true);
+                    mad(l0_c_pong_, l0_a_pong_, l0b, 128, 128, 128, 3, 0, 0, 1);
                     set_flag(PIPE_M, PIPE_MTE1, event);
                     ping_pong_flag_l0_b_ = 1 - ping_pong_flag_l0_b_;
-                    copy_matrix_cc_to_gm(gm_c, l0_c_ping_, 0, 128, 256, 128, 256,
+                    copy_matrix_cc_to_gm(gm_c + 128 * 128, l0_c_pong_, 0, 128, 128, 128, 128,
                                          3, F322F16, 0, false, true);
                     ping_pong_flag_l1_b_ = 1 - ping_pong_flag_l1_b_;
                     gm_c += 2 * pGroup * SIZE_128 * SIZE_128;
@@ -1282,6 +1292,10 @@ __aicore__ inline void CubeForwardPrefetchBank<TYPE, IF_BF16, WORKSPACE_TYPE, MI
     set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID1);
     set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID2);
     set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3);
+    if (compact_diagonal_) {
+        set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID4);
+        set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID5);
+    }
 
     set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
     set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
@@ -1296,6 +1310,10 @@ __aicore__ inline void CubeForwardPrefetchBank<TYPE, IF_BF16, WORKSPACE_TYPE, MI
     wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID1);
     wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID2);
     wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3);
+    if (compact_diagonal_) {
+        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID4);
+        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID5);
+    }
 
     wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
     wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
