@@ -12,6 +12,10 @@
 #include "kernel_operator.h"
 #include "lib/matmul_intf.h"
 #include "CubeForward.h"
+#if defined(ORIG_DTYPE_QUERY) && defined(ORIG_DTYPE_VALUE) && \
+    ORIG_DTYPE_QUERY == DT_BF16 && ORIG_DTYPE_VALUE == DT_FLOAT16
+#include "CubeForwardPrefetchBank.h"
+#endif
 #include "VectorForward.h"
 
 using namespace AscendC;
@@ -79,17 +83,29 @@ extern "C" __global__ __aicore__ void laser_attention(
         score_gm + static_cast<int64_t>(aicNum) * 128 * 128 * 32 * 2 * sizeof(float));
 
 #ifdef __DAV_C220_CUBE__
-    CUBE_FORWARD_ONLINE::CubeForward<bfloat16_t, false, half, true> op;
-    op.Init(q_gm, k_gm, v_gm, score_gm, score_gm, gm_attention_out, gm_rowsum_diag, gm_rowmax_diag, softmax_log_max_sum,
-        y, f, b, n, s1, s2, d, g, qkTriangle, sparseMode, windowLen, attention_out_gm);
-    if (compact) {
-        op.EnableCompactDiagonal(pairedScores);
+    if (compact && pairedScores) {
+        CUBE_FORWARD_PREFETCH_BANK::CubeForwardPrefetchBank<bfloat16_t, false, half, true> op;
+        op.Init(q_gm, k_gm, v_gm, score_gm, score_gm, gm_attention_out, gm_rowsum_diag, gm_rowmax_diag,
+            softmax_log_max_sum, y, f, b, n, s1, s2, d, g, qkTriangle, sparseMode, windowLen, attention_out_gm);
+        op.EnableCompactDiagonal(true);
+        op.SetPackedValue(tiling_data->compactMode >= 2);
+        if (tiling_data->compactMode == 3) {
+            op.SetBsndOutput(s1 - windowLen, tiling_data->sendPaddingRows);
+        }
+        op.Run();
+    } else {
+        CUBE_FORWARD_ONLINE::CubeForward<bfloat16_t, false, half, true> op;
+        op.Init(q_gm, k_gm, v_gm, score_gm, score_gm, gm_attention_out, gm_rowsum_diag, gm_rowmax_diag,
+            softmax_log_max_sum, y, f, b, n, s1, s2, d, g, qkTriangle, sparseMode, windowLen, attention_out_gm);
+        if (compact) {
+            op.EnableCompactDiagonal(pairedScores);
+        }
+        op.SetPackedValue(tiling_data->compactMode >= 2);
+        if (tiling_data->compactMode == 3) {
+            op.SetBsndOutput(s1 - windowLen, tiling_data->sendPaddingRows);
+        }
+        op.Run();
     }
-    op.SetPackedValue(tiling_data->compactMode >= 2);
-    if (tiling_data->compactMode == 3) {
-        op.SetBsndOutput(s1 - windowLen, tiling_data->sendPaddingRows);
-    }
-    op.Run();
 #elif __DAV_C220_VEC__
     VectorForward<half, false, half> op;
     op.Init(q_gm, k_gm, v_gm, atten_mask_gm, score_gm, score_gm, gm_attention_out, softmax_log_max_sum, gm_rowsum_diag,
