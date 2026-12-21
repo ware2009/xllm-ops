@@ -14,7 +14,7 @@
 #include "CubeForward.h"
 #if defined(ORIG_DTYPE_QUERY) && defined(ORIG_DTYPE_VALUE) && \
     ORIG_DTYPE_QUERY == DT_BF16 && ORIG_DTYPE_VALUE == DT_FLOAT16
-#include "CubeForwardPrefetchBank.h"
+#include "CubeForwardDiagL0.h"
 #endif
 #include "VectorForward.h"
 
@@ -84,7 +84,7 @@ extern "C" __global__ __aicore__ void laser_attention(
 
 #ifdef __DAV_C220_CUBE__
     if (compact && pairedScores) {
-        CUBE_FORWARD_PREFETCH_BANK::CubeForwardPrefetchBank<bfloat16_t, false, half, true> op;
+        CUBE_FORWARD_DIAG_L0::CubeForwardDiagL0<bfloat16_t, false, half, true> op;
         op.Init(q_gm, k_gm, v_gm, score_gm, score_gm, gm_attention_out, gm_rowsum_diag, gm_rowmax_diag,
             softmax_log_max_sum, y, f, b, n, s1, s2, d, g, qkTriangle, sparseMode, windowLen, attention_out_gm);
         op.EnableCompactDiagonal(true);
