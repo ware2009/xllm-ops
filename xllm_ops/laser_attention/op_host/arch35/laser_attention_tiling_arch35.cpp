@@ -42,9 +42,13 @@ constexpr int32_t kMaxToken = 2147483647;
 constexpr uint32_t kQTileRows = 128;
 constexpr uint32_t kKvTile = 128;
 
-bool FitsU32(int64_t value)
+// A3 uses signed 32-bit shape/index arithmetic everywhere (limit = INT32_MAX).
+// Keep the same upper bound on A5 so neither side accepts a shape that would
+// wrap 32-bit offsets in the other implementation.
+bool FitsIndex(int64_t value)
 {
-    return value > 0 && static_cast<uint64_t>(value) <= std::numeric_limits<uint32_t>::max();
+    return value > 0 && static_cast<uint64_t>(value) <=
+                            static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
 }
 
 // A3 fp16/mixed tail-mask width in removed columns (VectorForward.h:1491-1521,
@@ -78,7 +82,7 @@ ge::graphStatus TilingLaserAttentionAscend950(gert::TilingContext* context)
         return ge::GRAPH_FAILED;
     }
     for (size_t i = 0; i < 4; ++i) {
-        if (!FitsU32(q.GetDim(i)) || !FitsU32(k.GetDim(i)) || !FitsU32(v.GetDim(i))) {
+        if (!FitsIndex(q.GetDim(i)) || !FitsIndex(k.GetDim(i)) || !FitsIndex(v.GetDim(i))) {
             return ge::GRAPH_FAILED;
         }
     }
@@ -130,8 +134,9 @@ ge::graphStatus TilingLaserAttentionAscend950(gert::TilingContext* context)
     }
 
     const bool hasWindow = (*pPreTokens != kMaxToken);
-    if (bsnd || bnsdV16) {
-        // A3 TileRawBsnd / mixed BNSD reject optional masks.
+    // A3 TileRawBsnd and both mixed layouts (BNSD / BNSD_V16) reject optional
+    // masks and keep_prob != 1; uniform BNSD accepts and ignores them.
+    if (bsnd || mixed) {
         if (context->GetOptionalInputShape(3) || context->GetOptionalInputShape(4) ||
             context->GetOptionalInputShape(5) || *pKeepProb != 1.0f) {
             return ge::GRAPH_FAILED;
@@ -245,7 +250,10 @@ ge::graphStatus TilingLaserAttentionAscend950(gert::TilingContext* context)
             if (qSeqlen % 256 != 0 || kSeqlen % 256 != 0) {
                 return ge::GRAPH_FAILED;
             }
-        } else if (qSeqlen % kQTileRows != 0) {
+        } else if (qSeqlen < kQTileRows) {
+            // A3 blockRows_ = qSeq / 128 truncates tail rows; A5 qTileNum uses
+            // the same floor division, so non-multiples of 128 run the whole
+            // blocks and leave the tail output untouched. Require >= 1 tile.
             return ge::GRAPH_FAILED;
         }
         if (bnsdV16) {
@@ -266,7 +274,7 @@ ge::graphStatus TilingLaserAttentionAscend950(gert::TilingContext* context)
         return ge::GRAPH_FAILED;
     }
     const uint64_t headGroupSize = headNum / kvHeads;
-    if (!FitsU32(static_cast<int64_t>(headGroupSize))) {
+    if (!FitsIndex(static_cast<int64_t>(headGroupSize))) {
         return ge::GRAPH_FAILED;
     }
 
@@ -300,7 +308,7 @@ ge::graphStatus TilingLaserAttentionAscend950(gert::TilingContext* context)
 
     const uint64_t qTileNum = qSeqlen / kQTileRows;
     const uint64_t taskNum = batch * headNum * qTileNum;
-    if (!FitsU32(static_cast<int64_t>(taskNum))) {
+    if (!FitsIndex(static_cast<int64_t>(taskNum))) {
         return ge::GRAPH_FAILED;
     }
 

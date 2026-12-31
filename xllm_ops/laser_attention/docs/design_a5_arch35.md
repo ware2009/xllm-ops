@@ -119,7 +119,7 @@ A3 摸底关键事实（详见语义提取报告，代码行号为准）：
 - `isTriangle=false`、`sparseMode=0` 在 A3 tiling 中**硬编码**（tiling.cpp:198-201），causal/滑窗/sparse 是休眠半成品；
 - `atten_mask/alibi_mask/drop_mask/keep_prob/next_tokens/isHighPrecision` 在 A3 全部可达形态中**被接受但忽略**（kernel 无实际消费点）；
 - A3 真实能力 = fp16 dense（key0）+ bf16 dense（key1）+ **GQA**（headGroupSize 寻址）+ **mixed**（bf16 QK × fp16 V → bf16 out，key2：任意 batch、q/kv 行 %256、w<256；`#145` 已放开 B=1 与 147456 行上限）+ **pre_tokens 尾区剔除**；
-- k 维非 128 倍数时 A3 按 `floor(Sk/128)` 截断（超出列不参与计算）；q 维截断丢弃（尾行输出未定义 → A5 维持拒绝，属安全超集）。
+- k 维非 128 倍数时 A3 按 `floor(Sk/128)` 截断（超出列不参与计算）；q 维同样按 `floor(Sq/128)` 截断丢弃尾行（输出缓冲区预置零），A5 的 `qTileNum` 与 `LaValidOutRows` 复刻该行为；
 
 **对齐项**：GQA、bf16 用例、mixed 精度签名、pre_tokens 尾区剔除（复刻 A3 公式）、可选输入接受并忽略（与 A3 一致）、k 尾截断语义。
 **不做**：causal/sparse 真实语义（A3 无基准）、atten/alibi/dropout 的真实效果（A3 亦无）。
@@ -208,7 +208,8 @@ A3 host 可达的三个输入布局实现全部在 A5 落地，接口契约与 A
 共同点：
 - A5 的 S 始终 FP32（L0C/UB），无 A3 的 FP16 score 2^16 补偿，三布局都用 `scaleValue = *pScale`。
 - `BSND` 的 `qSeqlen/kSeqlen` 与 A3 一样向上对齐到 256，`visibleCols = kValidRows`（等价 A3 `windowLen = Align256(Skv) - Skv` 的尾部剔除）；输出与 LSE 只写有效行（LSE 写回按 8 float 对齐补 0，落在对齐区内的无效行）。
-- `BSND` / `BNSD_V16` 拒绝可选 mask 且要求 `keep_prob == 1.0`；`BSND` 要求 `pre_tokens == INT32_MAX` 且 `|scale| <= 65504`（与 A3 `TileRawBsnd` 一致）。
+- `BSND` / mixed（`BNSD` mixed 与 `BNSD_V16`）拒绝可选 mask 且要求 `keep_prob == 1.0`；`BSND` 要求 `pre_tokens == INT32_MAX` 且 `|scale| <= 65504`（与 A3 `TileRawBsnd` / mixed 校验一致）。
+- A5 对 A3 未显式校验但 kernel 行为未定义的输入保留更严的显式拒绝：`headDim != 128`、非 `BSND` 时 `pre_tokens < 0 || >= 256`（A3 fp16 尾掩码公式在 `w >= 256` 时 `tailLen = (256-w)%128` 为负）、非 mixed 的 `BNSD_V16` 及未知 `input_layout` 字符串；正常模型调用不会命中这些边界。
 - tiling POD `LA_TILING_VERSION = 3`，新增 `layoutMode / qValidRows / kValidRows / qRowStride / kvRowStride / vTileNum`（`sizeof == 112`，`offsetof(userWsBytes) == 104`）。
 
 ### 8.1 修复：PV 拍 MTE1→M 屏障位置（raw BSND 尾块不确定性的根因）
