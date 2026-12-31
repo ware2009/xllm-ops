@@ -245,14 +245,14 @@ def _pack_value_v16(value):
             .reshape(b, kvh, s, d))
 
 
-@pytest.mark.parametrize("seq_len", [256, 512])
-def test_laser_attention_bnsd_v16(a3_device, seq_len):
+@pytest.mark.parametrize("batch,seq_len", [(1, 256), (1, 512), (2, 256)])
+def test_laser_attention_bnsd_v16(a3_device, batch, seq_len):
     """BNSD_V16: mixed BNSD Q/K with prepacked fp16 V (headNum=3, kvHeads=1)."""
     torch.manual_seed(4242)
     heads = 3
-    q = (torch.randn(1, heads, seq_len, 128) * 0.5).bfloat16()
-    k = (torch.randn(1, 1, seq_len, 128) * 0.5).bfloat16()
-    v = (torch.randn(1, 1, seq_len, 128) * 0.5).half()
+    q = (torch.randn(batch, heads, seq_len, 128) * 0.5).bfloat16()
+    k = (torch.randn(batch, 1, seq_len, 128) * 0.5).bfloat16()
+    v = (torch.randn(batch, 1, seq_len, 128) * 0.5).half()
     scale = 128 ** -0.5
     packed = _pack_value_v16(v)
     args = q.npu(), k.npu(), packed.npu(), scale, heads
@@ -260,6 +260,8 @@ def test_laser_attention_bnsd_v16(a3_device, seq_len):
     lse, out = custom_ops.laser_attention_npu(*args, input_layout="BNSD_V16", return_lse=True)
     assert absent is None and out.dtype == torch.bfloat16 and out.is_contiguous()
     torch.testing.assert_close(plain.cpu(), out.cpu(), rtol=0, atol=0)
-    expected_lse, expected = _laser_attention_golden(q, k.expand(1, heads, -1, -1), v.expand(1, heads, -1, -1), scale)
+    expected_lse, expected = _laser_attention_golden(
+        q, k.expand(batch, heads, -1, -1), v.expand(batch, heads, -1, -1), scale
+    )
     torch.testing.assert_close(out.cpu().float(), expected, rtol=0.01, atol=0.003)
     torch.testing.assert_close(lse.cpu(), expected_lse, rtol=0, atol=0.01)

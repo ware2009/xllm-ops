@@ -118,7 +118,7 @@ SetTilingKey(3510)；SetBlockDim(coreNum)。
 A3 摸底关键事实（详见语义提取报告，代码行号为准）：
 - `isTriangle=false`、`sparseMode=0` 在 A3 tiling 中**硬编码**（tiling.cpp:198-201），causal/滑窗/sparse 是休眠半成品；
 - `atten_mask/alibi_mask/drop_mask/keep_prob/next_tokens/isHighPrecision` 在 A3 全部可达形态中**被接受但忽略**（kernel 无实际消费点）；
-- A3 真实能力 = fp16 dense（key0）+ bf16 dense（key1）+ **GQA**（headGroupSize 寻址）+ **mixed**（bf16 QK × fp16 V → bf16 out，key2：B=1、q/kv 行 %256、≤147456、w<256）+ **pre_tokens 尾区剔除**；
+- A3 真实能力 = fp16 dense（key0）+ bf16 dense（key1）+ **GQA**（headGroupSize 寻址）+ **mixed**（bf16 QK × fp16 V → bf16 out，key2：任意 batch、q/kv 行 %256、w<256；`#145` 已放开 B=1 与 147456 行上限）+ **pre_tokens 尾区剔除**；
 - k 维非 128 倍数时 A3 按 `floor(Sk/128)` 截断（超出列不参与计算）；q 维截断丢弃（尾行输出未定义 → A5 维持拒绝，属安全超集）。
 
 **对齐项**：GQA、bf16 用例、mixed 精度签名、pre_tokens 尾区剔除（复刻 A3 公式）、可选输入接受并忽略（与 A3 一致）、k 尾截断语义。
@@ -153,7 +153,7 @@ outBase(b,n) = qBase
 
 dtype 三元组 `(Tqk=bf16, Tv=fp16, Tout=bf16)`：QK bf16×bf16→L0C fp32（与现路径一致，arch35 Mmad 原生支持）；P 按 **fp16** 折半写回（与 fp16 dense 同模板参数）；PV fp16×fp16→fp32；输出 Cast 到 **bf16**（RINT，fp16→bf16 经 fp32 中转）。kernel 模板改为 `<Tqk, Tv, Tout>`，入口用 `DTYPE_QUERY / DTYPE_VALUE / DTYPE_ATTENTION_OUT` 注入。
 
-A3 的 compact diagonal / dense-fast 属性能实现（语义与通用路径相同），A5 不复刻；mixed 的 tiling 校验对齐 A3：`batch==1`、q/kv 行 `%256==0`、`<=147456`、`k.dim1==v.dim1`、`0<=w<256`。
+A3 的 compact diagonal / dense-fast 属性能实现（语义与通用路径相同），A5 不复刻；mixed 的 tiling 校验对齐 A3 HEAD（`#145` 后）：任意 batch（q/k/v 的 dim0 必须一致）、q/kv 行 `%256==0`、`k.dim1==v.dim1`、`0<=w<256`，不再限制 `batch==1` 或 147456 行。
 
 ### 6.5 def 签名（ascend950 换成带参注册）
 

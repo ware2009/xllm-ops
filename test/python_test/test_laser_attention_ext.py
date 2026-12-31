@@ -113,6 +113,25 @@ def test_laser_attention_mixed():
     torch.testing.assert_close(out.cpu().to(torch.float32), exp_out, atol=6e-2, rtol=6e-2)
 
 
+def test_laser_attention_mixed_batched():
+    """Mixed BNSD must accept batch > 1 like A3 (#145 lifted the B=1 limit)."""
+    torch.manual_seed(2026)
+    b, nq, nkv, sq, d = 2, 3, 1, 256, 128
+    g = nq // nkv
+    scale = 1.0 / math.sqrt(d)
+    q = (torch.randn(b, nq, sq, d, dtype=torch.float32) * 0.1).to(torch.bfloat16)
+    k = (torch.randn(b, nkv, sq, d, dtype=torch.float32) * 0.1).to(torch.bfloat16)
+    v = (torch.randn(b, nkv, sq, d, dtype=torch.float32) * 0.1).to(torch.float16)
+    exp_out, out_dtype = _laser_attention_golden_ext(q, k, v, scale, g, sq, torch.bfloat16)
+    lse, out = _run_npu(q, k, v, scale, nq, input_layout="BNSD", return_lse=True)
+    assert out.dtype == torch.bfloat16, f"mixed output dtype: {out.dtype}"
+    assert out.shape == (b, nq, sq, d)
+    torch.testing.assert_close(out.cpu().to(torch.float32), exp_out, atol=6e-2, rtol=6e-2)
+    torch.testing.assert_close(lse.cpu(), torch.logsumexp(
+        torch.matmul(q.float(), k.float().repeat_interleave(g, dim=1).transpose(-1, -2)) * scale, dim=-1
+    ), atol=5e-2, rtol=1e-2)
+
+
 # ---------------------------------------------------- pre_tokens tail mask ---
 @pytest.mark.parametrize("dtype,bf16_path", [
     (torch.float16, False),

@@ -41,7 +41,6 @@ using NativeData = ops::laser_attention::arch35::LaserAttentionArch35TilingData;
 constexpr int32_t kMaxToken = 2147483647;
 constexpr uint32_t kQTileRows = 128;
 constexpr uint32_t kKvTile = 128;
-constexpr int64_t kMaxMixedRows = 147456;
 
 bool FitsU32(int64_t value)
 {
@@ -229,7 +228,8 @@ ge::graphStatus TilingLaserAttentionAscend950(gert::TilingContext* context)
         headDim = static_cast<uint64_t>(q.GetDim(3));
         kValidRows = static_cast<uint64_t>(k.GetDim(2));
         kvHeads = static_cast<uint64_t>(k.GetDim(1));
-        if (q.GetDim(3) != k.GetDim(3) || k.GetDim(3) != v.GetDim(3) ||
+        if (q.GetDim(0) != k.GetDim(0) || q.GetDim(0) != v.GetDim(0) ||
+            q.GetDim(3) != k.GetDim(3) || k.GetDim(3) != v.GetDim(3) ||
             k.GetDim(2) != v.GetDim(2) || k.GetDim(1) != v.GetDim(1) ||
             headDim != 128u || headNum != static_cast<uint64_t>(*pHeadNum) ||
             kvHeads == 0u || headNum % kvHeads != 0u) {
@@ -240,9 +240,9 @@ ge::graphStatus TilingLaserAttentionAscend950(gert::TilingContext* context)
         qRowStride = headDim;
         kvRowStride = headDim;
         if (mixed) {
-            if (batch != 1 || qSeqlen % 256 != 0 || kSeqlen % 256 != 0 ||
-                qSeqlen > static_cast<uint64_t>(kMaxMixedRows) ||
-                kSeqlen > static_cast<uint64_t>(kMaxMixedRows)) {
+            // A3 (#145) lifted the single-batch and 147456-row limits of the
+            // mixed path; keep only the 256-row q/k alignment A3 still checks.
+            if (qSeqlen % 256 != 0 || kSeqlen % 256 != 0) {
                 return ge::GRAPH_FAILED;
             }
         } else if (qSeqlen % kQTileRows != 0) {

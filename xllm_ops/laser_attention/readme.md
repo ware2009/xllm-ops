@@ -17,6 +17,7 @@ A5 上 A3 host 可达的三个输入布局全部实现，接口契约与 A3 一�
 | `BNSD_V16` | BNSD 的 bf16 Q/K + 预打包 fp16 V，`headNum=3, kvHeads=1` | bf16，BNSD |
 
 - A5 的分数矩阵始终为 FP32，不需要 A3 的 FP16 补偿因子（`C`）与 `scale_value` 缩放拆分；三布局都直接使用常规 `scale_value`。
+- `BNSD` 的 mixed 与 `BNSD_V16` 支持任意 batch（Q/K/V 的 batch 维需一致），q/kv 行数需为 256 的倍数，`pre_tokens` 范围与 A3 相同（`[0, 256)`）。
 - `BSND` 直接按行跨度读原始张量，无需前处理；Q、KV 行数像 A3 一样向上对齐到 256，`pre_tokens` 需为默认值、`keep_prob` 为 1、不传掩码、`|scale_value| <= 65504`。
 - `BNSD_V16` 的 V 需按 16×16 分形预打包为 `[S/16, D/16, 16, 16]` 顺序（等价于 `reshape(B, Nkv, S/16, 16, D/16, 16).permute(0,1,2,4,3,5)` 后按 `[B, Nkv, S, 128]` 传入）。
 
